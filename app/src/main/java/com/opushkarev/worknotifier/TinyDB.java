@@ -1,4 +1,4 @@
-package com.brij1999.worknotifier;
+package com.opushkarev.worknotifier;
 /*
  * Copyright 2014 KC Ochibili
  *
@@ -65,7 +65,6 @@ public class TinyDB {
             bitmapFromPath = BitmapFactory.decodeFile(path);
 
         } catch (Exception e) {
-            // TODO: handle exception
             e.printStackTrace();
         }
 

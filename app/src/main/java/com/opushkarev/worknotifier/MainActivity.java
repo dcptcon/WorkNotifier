@@ -1,8 +1,8 @@
-package com.brij1999.worknotifier;
+package com.opushkarev.worknotifier;
 
-import static com.brij1999.worknotifier.WorkNotifierListenerService.SERVICE_NOTIFICATION_ID;
-import static com.brij1999.worknotifier.WorkNotifierListenerService.WORKNOTIFIER_HIDE_MONITOR_NTF;
-import static com.brij1999.worknotifier.WorkNotifierListenerService.WORKNOTIFIER_LISTENER_ACTIVE;
+import static com.opushkarev.worknotifier.WorkNotifierPrefs.SERVICE_NOTIFICATION_ID;
+import static com.opushkarev.worknotifier.WorkNotifierPrefs.WORKNOTIFIER_HIDE_MONITOR_NTF;
+import static com.opushkarev.worknotifier.WorkNotifierPrefs.WORKNOTIFIER_LISTENER_ACTIVE;
 
 import android.app.AlertDialog;
 import android.app.Notification;
@@ -12,6 +12,8 @@ import android.app.PendingIntent;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.net.Uri;
 import android.os.Bundle;
@@ -104,6 +106,7 @@ public class MainActivity extends AppCompatActivity {
             if(!tinydb.getBoolean(WORKNOTIFIER_LISTENER_ACTIVE)) {
                 //start
                 tinydb.putBoolean(WORKNOTIFIER_LISTENER_ACTIVE, true);
+                DiagnosticsStore.recordMonitoringState(getApplicationContext(), true);
                 serviceBtn.setBackgroundTintList(ColorStateList.valueOf(getColor(R.color.colorOff)));
                 Toast.makeText(MainActivity.this, "Notification Monitoring Enabled", Toast.LENGTH_SHORT).show();
                 logger.log("MainActivity", "onCreate-onClick", "Service Started");
@@ -125,6 +128,7 @@ public class MainActivity extends AppCompatActivity {
             } else {
                 //stop
                 tinydb.putBoolean(WORKNOTIFIER_LISTENER_ACTIVE, false);
+                DiagnosticsStore.recordMonitoringState(getApplicationContext(), false);
                 serviceBtn.setBackgroundTintList(ColorStateList.valueOf(getColor(R.color.colorOn)));
                 Toast.makeText(MainActivity.this, "Notification Monitoring Disabled", Toast.LENGTH_SHORT).show();
                 logger.log("MainActivity", "onCreate-onClick", "Service Stopped");
@@ -151,40 +155,55 @@ public class MainActivity extends AppCompatActivity {
     }
 
     public void addURL(String input) {
-        try {
-            URL url = new URL(input);
-            Uri uri = Uri.parse(url.toString());
-            String pkgName = uri.getQueryParameter("id");
+        String normalizedInput = input == null ? "" : input.trim();
+        if(normalizedInput.isEmpty()) {
+            Toast.makeText(MainActivity.this, "Enter a package name or Play Store URL", Toast.LENGTH_SHORT).show();
+            return;
+        }
 
-            if(!url.getHost().equals("play.google.com")) {
-                Toast.makeText(MainActivity.this, "Not a play-store URL", Toast.LENGTH_SHORT).show();
-            } else if(appManager.containsPkg(pkgName)) {
+        try {
+            String pkgName = extractPackageName(normalizedInput);
+            if(TextUtils.isEmpty(pkgName)) {
+                Toast.makeText(MainActivity.this, "Not a valid package or Play Store URL", Toast.LENGTH_SHORT).show();
+                return;
+            }
+
+            if(appManager.containsPkg(pkgName)) {
                 Toast.makeText(MainActivity.this, "App is already being monitored", Toast.LENGTH_SHORT).show();
             } else {
                 ExecutorService executorService = Executors.newSingleThreadExecutor();
-                AppInfo app = new AppInfo();
+                AppInfo installedApp = resolveInstalledApp(pkgName);
+                AppInfo app = installedApp == null ? new AppInfo() : installedApp;
                 app.setAppPkg(pkgName);
+                if(TextUtils.isEmpty(app.getAppName())) {
+                    app.setAppName(pkgName);
+                }
 
                 executorService.execute(() -> {
-                    URL iconURL = null;
-                    String appName = "";
-                    try {
-                        Document doc = Jsoup.connect("https://play.google.com/store/apps/details?id="+pkgName).get();
-                        Element image = doc.select("img[alt=\"Icon image\"]").first();
-                        Element name = doc.select("[itemprop=\"name\"] span").first();
+                    if(installedApp == null && looksLikePlayStoreUrl(normalizedInput)) {
+                        try {
+                            Document doc = Jsoup.connect("https://play.google.com/store/apps/details?id="+pkgName).get();
+                            Element image = doc.select("img[alt=\"Icon image\"]").first();
+                            Element name = doc.select("[itemprop=\"name\"] span").first();
 
-                        iconURL = (image==null) ? new URL("https://github.com/brij1999/MiscFiles/raw/master/android_icon.png") : new URL(image.attr("src").replaceAll("=s180-rw", "=s360-rw"));
-                        appName = (name==null) ? pkgName : name.text();
-                    } catch (NullPointerException | IOException e) {
-                        e.printStackTrace();
+                            if (image != null) {
+                                app.setAppIcon(new URL(image.attr("src").replaceAll("=s180-rw", "=s360-rw")));
+                            }
+                            if (name != null) {
+                                app.setAppName(name.text());
+                            }
+                        } catch (NullPointerException | IOException e) {
+                            e.printStackTrace();
+                        }
                     }
-                    app.setAppName(appName);
-                    app.setAppIcon(iconURL);
                     appManager.addApp(app);
+                    DiagnosticsStore.recordMonitoredAppAdded(getApplicationContext(), pkgName);
                     logger.log("MainActivity", "addURL", "App Added: "+app);
 
                     runOnUiThread(() -> {
-                        homeFragment.adapter.notifyItemInserted(appManager.size()-1);
+                        if (homeFragment.adapter != null) {
+                            homeFragment.adapter.notifyItemInserted(appManager.size()-1);
+                        }
                         Toast.makeText(MainActivity.this, app.getAppName()+" is now being monitored", Toast.LENGTH_SHORT).show();
                     });
                 });
@@ -194,6 +213,40 @@ public class MainActivity extends AppCompatActivity {
             e.printStackTrace();
         }
 
+    }
+
+    private boolean looksLikePlayStoreUrl(String input) {
+        return input.startsWith("http://") || input.startsWith("https://") || input.startsWith("market://");
+    }
+
+    private String extractPackageName(String input) throws MalformedURLException {
+        if (input.startsWith("market://")) {
+            return Uri.parse(input).getQueryParameter("id");
+        }
+        if (!looksLikePlayStoreUrl(input)) {
+            return input;
+        }
+
+        URL url = new URL(input);
+        if(url.getHost() == null || !url.getHost().contains("play.google.com")) {
+            return null;
+        }
+        Uri uri = Uri.parse(url.toString());
+        return uri.getQueryParameter("id");
+    }
+
+    private AppInfo resolveInstalledApp(String pkgName) {
+        try {
+            PackageManager packageManager = getPackageManager();
+            ApplicationInfo appInfo = packageManager.getApplicationInfo(pkgName, 0);
+            CharSequence label = packageManager.getApplicationLabel(appInfo);
+            AppInfo resolvedApp = new AppInfo();
+            resolvedApp.setAppPkg(pkgName);
+            resolvedApp.setAppName(label == null ? pkgName : label.toString());
+            return resolvedApp;
+        } catch (PackageManager.NameNotFoundException ignored) {
+            return null;
+        }
     }
 
 

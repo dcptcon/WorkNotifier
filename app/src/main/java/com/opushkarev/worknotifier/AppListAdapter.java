@@ -1,6 +1,7 @@
-package com.brij1999.worknotifier;
+package com.opushkarev.worknotifier;
 
 import android.content.Context;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.os.Handler;
@@ -44,14 +45,23 @@ public class AppListAdapter extends RecyclerView.Adapter<AppListAdapter.AppListV
         AppInfo app = appManager.getApp(position);
         holder.appName.setText(app.getAppName());
         holder.appPkg.setText(app.getAppPkg());
-        executorService.execute(() -> {
+        if (app.getAppIcon() == null) {
             try {
-                Bitmap image = BitmapFactory.decodeStream(app.getAppIcon().openConnection().getInputStream());
-                new Handler(Looper.getMainLooper()).post(() -> holder.appIcon.setImageBitmap(image));
-            } catch (NullPointerException | IOException e) {
-                e.printStackTrace();
+                holder.appIcon.setImageDrawable(ctx.getPackageManager().getApplicationIcon(app.getAppPkg()));
+            } catch (PackageManager.NameNotFoundException e) {
+                holder.appIcon.setImageResource(android.R.drawable.sym_def_app_icon);
             }
-        });
+        } else {
+            executorService.execute(() -> {
+                try {
+                    Bitmap image = BitmapFactory.decodeStream(app.getAppIcon().openConnection().getInputStream());
+                    new Handler(Looper.getMainLooper()).post(() -> holder.appIcon.setImageBitmap(image));
+                } catch (IOException e) {
+                    e.printStackTrace();
+                    new Handler(Looper.getMainLooper()).post(() -> holder.appIcon.setImageResource(android.R.drawable.sym_def_app_icon));
+                }
+            });
+        }
     }
 
     @Override
@@ -72,8 +82,13 @@ public class AppListAdapter extends RecyclerView.Adapter<AppListAdapter.AppListV
             appPkg = itemView.findViewById(R.id.appPkg);
             appRemoveBtn = itemView.findViewById(R.id.appRemoveBtn);
             appRemoveBtn.setOnClickListener(view -> {
-                AppInfo app = appManager.removeApp(getAdapterPosition());
-                adapter.notifyItemRemoved(getAdapterPosition());
+                int position = getAdapterPosition();
+                if (position == RecyclerView.NO_POSITION) {
+                    return;
+                }
+                AppInfo app = appManager.removeApp(position);
+                DiagnosticsStore.recordMonitoredAppRemoved(adapter.ctx, app.getAppPkg());
+                adapter.notifyItemRemoved(position);
                 Toast.makeText(adapter.ctx, app.getAppName()+" removed from monitoring", Toast.LENGTH_SHORT).show();
             });
         }

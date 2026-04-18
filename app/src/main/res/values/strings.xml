@@ -11,6 +11,12 @@
     <string name="no">No</string>
 
     <string name="hero_heading">"Add Work Apps"</string>
-    <string name="url_input_hint">"Example: https://play.google.com/store/apps/details?id=your.work.app"</string>
-    <string name="hero_desc">"Insert the play-store links for all the work-profile apps, whose notifications you'll like to receive on the smartwatch."</string>
+    <string name="url_input_hint">"Example: com.example.workapp or https://play.google.com/store/apps/details?id=com.example.workapp"</string>
+    <string name="hero_desc">"Add a work-profile package name or Play Store link, then use Diagnostics to confirm whether callbacks are arriving and being forwarded."</string>
+    <string name="settings_diagnostics_title">Diagnostics</string>
+    <string name="settings_diagnostics_description">Use this report to confirm listener access, notification settings, and the last callback/forwarding result.</string>
+    <string name="open_listener_settings">Open listener settings</string>
+    <string name="open_notification_settings">Open notification settings</string>
+    <string name="reset_diagnostics">Reset diagnostics</string>
+    <string name="diagnostic_report_title">Runtime report</string>
 </resources>

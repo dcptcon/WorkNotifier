@@ -1,4 +1,4 @@
-package com.brij1999.worknotifier;
+package com.opushkarev.worknotifier;
 
 import androidx.annotation.NonNull;
 
