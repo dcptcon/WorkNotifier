@@ -1,191 +1,317 @@
 package com.opushkarev.worknotifier
 
+import android.Manifest
 import android.app.Notification
-import android.app.NotificationManager
-import android.app.PendingIntent
-import android.content.Context
-import android.content.Intent
+import android.content.ComponentName
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.Icon
+import android.os.Build
 import android.os.Bundle
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import android.util.Log
+import androidx.core.app.RemoteInput as CompatRemoteInput
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.graphics.drawable.IconCompat
+import kotlinx.coroutines.runBlocking
 
 class WorkNotifierListenerService : NotificationListenerService() {
-    private lateinit var appManager: AppManager
-    private lateinit var logger: Logger
-    private lateinit var notificationManager: NotificationManager
-    private lateinit var tinydb: TinyDB
+    private val repository by lazy { NotifierRepository(applicationContext) }
+    private val logTag = "WorkNotifierListener"
 
     override fun onCreate() {
         super.onCreate()
-        appManager = AppManager.getInstance(applicationContext)
-        logger = Logger.getInstance(applicationContext)
-        tinydb = TinyDB(applicationContext)
-        notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        DiagnosticsStore.recordServiceCreated(applicationContext)
-        logger.log("WorkNotifierListenerService", "onCreate", "Hello")
-    }
-
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        DiagnosticsStore.recordServiceStartCommand(applicationContext)
-        logger.log("WorkNotifierListenerService", "onStartCommand", "Inside")
-        return START_REDELIVER_INTENT
+        NotificationChannels.ensureChannels(this)
+        Log.d(logTag, "onCreate")
+        runBlocking { repository.recordLifecycle("Created") }
     }
 
     override fun onListenerConnected() {
         super.onListenerConnected()
-        DiagnosticsStore.recordListenerConnected(applicationContext)
-        logger.log("WorkNotifierListenerService", "onListenerConnected", "Listener Connected")
-        maybeShowServiceNotification()
+        Log.d(logTag, "onListenerConnected")
+        runBlocking { repository.recordLifecycle("Connected") }
     }
 
     override fun onListenerDisconnected() {
-        DiagnosticsStore.recordListenerDisconnected(applicationContext)
-        logger.log("WorkNotifierListenerService", "onListenerDisconnected", "Listener Disconnected")
-
-        if (!tinydb.getBoolean(WorkNotifierPrefs.WORKNOTIFIER_HIDE_MONITOR_NTF) &&
-            hasNotification(WorkNotifierPrefs.SERVICE_NOTIFICATION_ID) &&
-            !tinydb.getBoolean(WorkNotifierPrefs.WORKNOTIFIER_LISTENER_ACTIVE)
-        ) {
-            notificationManager.cancel(WorkNotifierPrefs.SERVICE_NOTIFICATION_ID)
-        }
-
+        Log.d(logTag, "onListenerDisconnected")
+        runBlocking { repository.recordLifecycle("Disconnected") }
+        requestRebind(ComponentName(this, WorkNotifierListenerService::class.java))
         super.onListenerDisconnected()
     }
 
     override fun onDestroy() {
-        logger.log("WorkNotifierListenerService", "onDestroy", "Service Killed")
+        Log.d(logTag, "onDestroy")
+        runBlocking { repository.recordLifecycle("Destroyed") }
         super.onDestroy()
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
-        val packageName = sbn.packageName
-        DiagnosticsStore.recordCallbackReceived(applicationContext, packageName)
-        logger.log("WorkNotifierListenerService", "onNotificationPosted", "Invoked ($packageName)")
+        val sourcePackage = sbn.packageName
+        val isSelfNotification = sourcePackage == applicationContext.packageName
+        Log.d(logTag, "onNotificationPosted package=$sourcePackage key=${sbn.key}")
+        runBlocking {
+            repository.recordCallback(
+                packageName = sourcePackage,
+                includeInRecents = !isSelfNotification,
+            )
+        }
 
-        if (!tinydb.getBoolean(WorkNotifierPrefs.WORKNOTIFIER_LISTENER_ACTIVE)) {
-            DiagnosticsStore.recordSkipped(applicationContext, packageName, "Monitoring disabled")
+        if (isSelfNotification) {
+            Log.d(logTag, "skip self notification")
+            runBlocking { repository.recordSkip(sourcePackage, "App notification") }
             return
         }
 
-        if (!sbn.isClearable) {
-            DiagnosticsStore.recordSkipped(applicationContext, packageName, "Notification not clearable")
+        val state = runBlocking { repository.snapshot() }
+        if (!state.monitoringEnabled) {
+            Log.d(logTag, "skip monitoring disabled")
+            runBlocking { repository.recordSkip(sourcePackage, "Monitoring disabled") }
             return
         }
 
-        if (packageName == applicationContext.packageName) {
-            DiagnosticsStore.recordSkipped(applicationContext, packageName, "App notification")
+        if (!state.forwardOngoing && !sbn.isClearable) {
+            Log.d(logTag, "skip not clearable")
+            runBlocking { repository.recordSkip(sourcePackage, "Notification not clearable") }
             return
         }
 
-        if (!appManager.containsPkg(packageName)) {
-            DiagnosticsStore.recordSkipped(applicationContext, packageName, "Package not monitored")
+        if (!state.monitoredPackages.contains(sourcePackage)) {
+            Log.d(logTag, "skip package not monitored")
+            runBlocking { repository.recordSkip(sourcePackage, "Package not monitored") }
+            return
+        }
+
+        if (!NotificationManagerCompat.from(this).areNotificationsEnabled()) {
+            Log.d(logTag, "skip app notifications disabled")
+            runBlocking { repository.recordSkip(sourcePackage, "App notifications disabled") }
+            return
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            Log.d(logTag, "skip post notifications denied")
+            runBlocking { repository.recordSkip(sourcePackage, "POST_NOTIFICATIONS denied") }
             return
         }
 
         try {
-            val rebuiltNotification = buildForwardedNotification(sbn)
-            notificationManager.notify(getModId(sbn), rebuiltNotification)
-            DiagnosticsStore.recordForwarded(applicationContext, packageName)
-            logger.log(
-                "WorkNotifierListenerService",
-                "onNotificationPosted",
-                "Created Notification for $packageName"
-            )
-        } catch (exception: Exception) {
-            DiagnosticsStore.recordError(
-                applicationContext,
-                packageName,
-                "${exception.javaClass.simpleName}: ${exception.message ?: "unknown"}"
-            )
-            logger.log(
-                "WorkNotifierListenerService",
-                "onNotificationPosted",
-                "Forward failed for $packageName"
-            )
-        }
-    }
-
-    fun getModId(sbn: StatusBarNotification): Int {
-        return sbn.packageName.hashCode() + sbn.id
-    }
-
-    private fun maybeShowServiceNotification() {
-        if (tinydb.getBoolean(WorkNotifierPrefs.WORKNOTIFIER_HIDE_MONITOR_NTF)) {
-            return
-        }
-
-        if (!hasNotification(WorkNotifierPrefs.SERVICE_NOTIFICATION_ID) &&
-            tinydb.getBoolean(WorkNotifierPrefs.WORKNOTIFIER_LISTENER_ACTIVE)
-        ) {
-            val contentIntent = Intent(applicationContext, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+            NotificationChannels.ensureChannels(this)
+            val forwarded = buildForwardedNotification(sbn)
+            NotificationManagerCompat.from(this).notify(sbn.key.hashCode(), forwarded)
+            Log.d(logTag, "forwarded package=$sourcePackage key=${sbn.key}")
+            runBlocking { repository.recordForwarded(sourcePackage) }
+            if (state.cancelOriginal) {
+                cancelNotification(sbn.key)
             }
-            val pendingIntent = PendingIntent.getActivity(
-                applicationContext,
-                0,
-                contentIntent,
-                PendingIntent.FLAG_IMMUTABLE
-            )
-
-            val notification = Notification.Builder(
-                applicationContext,
-                MainActivity.NOTIFICATION_CHANNEL_ID
-            )
-                .setContentTitle("WorkNotifier Enabled")
-                .setContentText("Forwarding notifications of monitored apps to watch")
-                .setSmallIcon(applicationInfo.icon)
-                .setContentIntent(pendingIntent)
-                .setOngoing(true)
-
-            notificationManager.notify(WorkNotifierPrefs.SERVICE_NOTIFICATION_ID, notification.build())
+        } catch (exception: Exception) {
+            Log.e(logTag, "forward failed for package=$sourcePackage", exception)
+            val message = "${exception::class.java.simpleName}: ${exception.message ?: "Unknown error"}"
+            runBlocking { repository.recordError(sourcePackage, message) }
         }
     }
 
-    private fun hasNotification(notificationId: Int): Boolean {
-        return notificationManager.activeNotifications.any { it.id == notificationId }
+    override fun onNotificationRemoved(sbn: StatusBarNotification) {
+        Log.d(logTag, "onNotificationRemoved package=${sbn.packageName} key=${sbn.key}")
+        if (sbn.packageName != applicationContext.packageName) {
+            NotificationManagerCompat.from(this).cancel(sbn.key.hashCode())
+        }
+        super.onNotificationRemoved(sbn)
     }
 
     private fun buildForwardedNotification(sbn: StatusBarNotification): Notification {
-        val extras = sbn.notification.extras ?: Bundle.EMPTY
-        val packageName = sbn.packageName
-        val appName = appManager.getApp(packageName)?.appName ?: packageName
-        val originalTitle = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
-        val originalText = preferredText(extras)
+        val original = sbn.notification
+        val extras = original.extras ?: Bundle.EMPTY
+        val messagingStyle = resolveMessagingStyle(original)
+        val title = preferredTitle(extras, sbn.packageName, messagingStyle)
+        val body = preferredBody(extras, messagingStyle)
+        val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()
+        val sourceLabel = resolveSourceLabel(sbn.packageName)
 
-        val builder = Notification.Builder(applicationContext, MainActivity.NOTIFICATION_CHANNEL_ID)
-            .setSmallIcon(applicationInfo.icon)
-            .setContentTitle(
-                if (originalTitle.isNotEmpty()) "$appName: $originalTitle" else appName
-            )
-            .setContentText(
-                if (originalText.isNotEmpty()) originalText else "Forwarded notification from $packageName"
-            )
-            .setSubText(packageName)
-            .setAutoCancel(true)
-            .setShowWhen(true)
+        val builder = NotificationCompat.Builder(this, NotificationChannels.FORWARDED_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification_stat)
+            .setContentTitle(title)
+            .setContentText(body.ifBlank { "Forwarded notification from ${sbn.packageName}" })
+            .setSubText(sourceLabel)
+            .setCategory(original.category)
             .setWhen(sbn.postTime)
-            .setGroup("worknotifier-forwarded")
+            .setShowWhen(true)
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(false)
 
-        sbn.notification.contentIntent?.let(builder::setContentIntent)
+        if (messagingStyle != null) {
+            builder.setStyle(messagingStyle)
+        } else if (bigText.isNotBlank()) {
+            builder.setStyle(
+                NotificationCompat.BigTextStyle()
+                    .setBigContentTitle(title)
+                    .bigText(bigText)
+            )
+        } else if (body.isNotBlank()) {
+            builder.setStyle(NotificationCompat.BigTextStyle().bigText(body))
+        }
 
-        if (originalText.isNotEmpty()) {
-            builder.setStyle(Notification.BigTextStyle().bigText(originalText))
+        original.contentIntent?.let(builder::setContentIntent)
+        original.deleteIntent?.let(builder::setDeleteIntent)
+        resolveLargeIcon(sbn)?.let(builder::setLargeIcon)
+
+        original.actions.orEmpty().forEach { action ->
+            convertAction(action)?.let(builder::addAction)
         }
 
         return builder.build()
     }
 
-    private fun preferredText(extras: Bundle): String {
-        val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()
-        if (bigText.isNotEmpty()) {
-            return bigText
+    private fun preferredTitle(
+        extras: Bundle,
+        fallbackPackage: String,
+        messagingStyle: NotificationCompat.MessagingStyle?,
+    ): String {
+        messagingStyle?.messages?.lastOrNull()?.person?.name
+            ?.toString()
+            ?.trim()
+            ?.takeIf(String::isNotBlank)
+            ?.let { return it }
+
+        messagingStyle?.conversationTitle
+            ?.toString()
+            ?.trim()
+            ?.takeIf(String::isNotBlank)
+            ?.let { return it }
+
+        return listOf(
+            Notification.EXTRA_CONVERSATION_TITLE,
+            Notification.EXTRA_TITLE_BIG,
+            Notification.EXTRA_TITLE,
+        ).firstNotNullOfOrNull { key ->
+            extras.getCharSequence(key)?.toString()?.trim()?.takeIf(String::isNotBlank)
+        } ?: fallbackPackage
+    }
+
+    private fun preferredBody(
+        extras: Bundle,
+        messagingStyle: NotificationCompat.MessagingStyle?,
+    ): String {
+        messagingStyle?.messages?.lastOrNull()?.text
+            ?.toString()
+            ?.trim()
+            ?.takeIf(String::isNotBlank)
+            ?.let { return it }
+
+        return listOf(
+            Notification.EXTRA_BIG_TEXT,
+            Notification.EXTRA_TEXT,
+            Notification.EXTRA_SUB_TEXT,
+            Notification.EXTRA_SUMMARY_TEXT,
+        ).firstNotNullOfOrNull { key ->
+            extras.getCharSequence(key)?.toString()?.trim()?.takeIf(String::isNotBlank)
+        }.orEmpty()
+    }
+
+    private fun convertAction(action: Notification.Action): NotificationCompat.Action? {
+        val pendingIntent = action.actionIntent ?: return null
+        val iconCompat = runCatching {
+            action.getIcon()?.let(IconCompat::createFromIcon)
+        }.getOrNull() ?: IconCompat.createWithResource(this, R.drawable.ic_notification_stat)
+
+        val builder = NotificationCompat.Action.Builder(
+            iconCompat,
+            action.title,
+            pendingIntent,
+        )
+            .addExtras(action.extras)
+            .setAllowGeneratedReplies(action.allowGeneratedReplies)
+            .setSemanticAction(action.semanticAction)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            builder.setContextual(action.isContextual)
         }
 
-        val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
-        if (text.isNotEmpty()) {
-            return text
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setAuthenticationRequired(action.isAuthenticationRequired)
         }
 
-        return extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim().orEmpty()
+        action.remoteInputs.orEmpty().forEach { remoteInput ->
+            builder.addRemoteInput(remoteInput.toCompatRemoteInput())
+        }
+
+        action.getDataOnlyRemoteInputs().orEmpty().forEach { remoteInput ->
+            builder.addRemoteInput(remoteInput.toCompatRemoteInput())
+        }
+
+        return builder.build()
+    }
+
+    private fun android.app.RemoteInput.toCompatRemoteInput(): CompatRemoteInput {
+        val builder = CompatRemoteInput.Builder(resultKey)
+            .setLabel(label)
+            .setChoices(choices)
+            .setAllowFreeFormInput(allowFreeFormInput)
+            .addExtras(extras)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            allowedDataTypes.forEach { mimeType ->
+                builder.setAllowDataType(mimeType, true)
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            builder.setEditChoicesBeforeSending(editChoicesBeforeSending)
+        }
+
+        return builder.build()
+    }
+
+    private fun resolveMessagingStyle(original: Notification): NotificationCompat.MessagingStyle? {
+        return runCatching {
+            NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(original)
+        }.getOrNull()
+    }
+
+    private fun resolveSourceLabel(packageName: String): String {
+        return runCatching {
+            packageManager.getApplicationLabel(
+                packageManager.getApplicationInfo(packageName, 0)
+            ).toString()
+        }.getOrDefault(packageName)
+    }
+
+    private fun resolveLargeIcon(sbn: StatusBarNotification): Bitmap? {
+        val original = sbn.notification
+
+        runCatching {
+            original.getLargeIcon()?.let(::loadBitmapFromIcon)
+        }.getOrNull()?.let { return it }
+
+        runCatching {
+            original.smallIcon?.let(::loadBitmapFromIcon)
+        }.getOrNull()?.let { return it }
+
+        return runCatching {
+            packageManager.getApplicationIcon(sbn.packageName).toBitmap()
+        }.getOrNull()
+    }
+
+    private fun loadBitmapFromIcon(icon: Icon): Bitmap? {
+        return icon.loadDrawable(this)?.toBitmap()
+    }
+
+    private fun Drawable.toBitmap(): Bitmap {
+        if (this is BitmapDrawable && bitmap != null) {
+            return bitmap
+        }
+
+        val width = intrinsicWidth.takeIf { it > 0 } ?: 96
+        val height = intrinsicHeight.takeIf { it > 0 } ?: 96
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        setBounds(0, 0, canvas.width, canvas.height)
+        draw(canvas)
+        return bitmap
     }
 }
