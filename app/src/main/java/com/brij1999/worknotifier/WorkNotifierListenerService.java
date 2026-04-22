@@ -103,6 +103,18 @@ public class WorkNotifierListenerService extends NotificationListenerService {
         if(!appManager.containsPkg(packageName))  return;
 
         Notification.Builder reBuilder = Notification.Builder.recoverBuilder(getApplicationContext(), ntf).setChannelId(MainActivity.NOTIFICATION_CHANNEL_ID).setGroup(packageName);
+
+                // --- START OF GARMIN / ANDROID 16 INTENT FIX ---
+        Intent dummyIntent = new Intent(getApplicationContext(), MainActivity.class);
+        PendingIntent pendingIntent = PendingIntent.getActivity(
+                getApplicationContext(), 
+                0, 
+                dummyIntent, 
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
+        );
+        reBuilder.setContentIntent(pendingIntent);
+        // --- END OF GARMIN / ANDROID 16 INTENT FIX ---
+        
         mNotificationManager.notify(getModId(sbn), reBuilder.build());
         cancelNotification(sbn.getKey());
         logger.log("WorkNotifierListenerService", "onNotificationPosted", "Created Notification for "+packageName);
